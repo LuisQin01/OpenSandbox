@@ -56,7 +56,8 @@ func (a *stubAllocator) GetSandboxAllocation(_ context.Context, _ *sandboxv1alph
 func (a *stubAllocator) GetSandboxReleased(_ context.Context, _ *sandboxv1alpha1.BatchSandbox) ([]string, error) {
 	return nil, nil
 }
-func (a *stubAllocator) ReleasePodsAllocation(_ context.Context, _ string, _ string, _ []string) {}
+func (a *stubAllocator) ReleasePodsAllocation(_ context.Context, _ string, _ string, _ string, _ []string) {
+}
 
 func newEvictionTestPod(name string, labels map[string]string, deleting bool) *corev1.Pod {
 	pod := &corev1.Pod{

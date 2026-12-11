@@ -848,6 +848,15 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 			continue
 		}
 
+		// alloc-status retains historical Pods after their recycle has completed.
+		// A stale scheduling request must not recycle those Pods again.
+		released, err := r.Allocator.GetSandboxReleased(ctx, latestSandbox)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read alloc-released for sandbox %s before recycling: %w", key, err))
+			continue
+		}
+		owned = sets.List(sets.New(owned...).Difference(sets.New(released...)))
+
 		eligiblePods := make([]string, 0, len(podNames))
 		if len(orphans) > 0 {
 			if outcome.orphans == nil {
@@ -873,6 +882,31 @@ func (r *PoolReconciler) doRecycle(ctx context.Context, pool *sandboxv1alpha1.Po
 		eligible[sandboxName] = eligiblePods
 		if len(allowed) > 0 {
 			outcome.sandboxes = append(outcome.sandboxes, latestSandbox)
+		}
+	}
+	if len(eligible) == 0 {
+		return outcome, gerrors.Join(errs...)
+	}
+
+	// doAllocate runs before doRelease. Check the current reservation, not the
+	// scheduling snapshot, including for sandboxes already gone from the API.
+	// Unreserved entries still need handback (for example, Pods pruned after
+	// Pool recreation); runRecycleTasks verifies Pod ownership before recycling.
+	allocation, err := r.Allocator.GetPoolAllocation(ctx, pool)
+	if err != nil {
+		return outcome, gerrors.Join(append(errs, fmt.Errorf("read pool allocation before recycling: %w", err))...)
+	}
+	for sandboxName, podNames := range eligible {
+		owned := make([]string, 0, len(podNames))
+		for _, podName := range podNames {
+			if owner, reserved := allocation[podName]; !reserved || owner == sandboxName {
+				owned = append(owned, podName)
+			}
+		}
+		if len(owned) == 0 {
+			delete(eligible, sandboxName)
+		} else {
+			eligible[sandboxName] = owned
 		}
 	}
 	if len(eligible) == 0 {
@@ -1077,8 +1111,8 @@ func (r *PoolReconciler) doRelease(ctx context.Context, pool *sandboxv1alpha1.Po
 	}
 
 	// 5. Release in-memory allocations for orphan pods directly (no annotation to persist).
-	if len(orphanPods) > 0 {
-		r.Allocator.ReleasePodsAllocation(ctx, pool.Namespace, pool.Name, orphanPods)
+	for sandboxName, podNames := range orphanPods {
+		r.Allocator.ReleasePodsAllocation(ctx, pool.Namespace, pool.Name, sandboxName, podNames)
 	}
 
 	return outcome.toDelete, outcome.deferred || outcome.inProgress, gerrors.Join(err, syncErr, finalizeErr)
@@ -1137,7 +1171,7 @@ func (r *PoolReconciler) pendingPoolPods(ctx context.Context, sandbox *sandboxv1
 
 // getLatestReleased computes the latest released pods for each sandbox by merging current released with recycle-succeeded pods.
 // It also returns pods with no live sandbox in this pool for direct release by the caller.
-func (r *PoolReconciler) getLatestReleased(ctx context.Context, batchSandboxes []*sandboxv1alpha1.BatchSandbox, succeedMap map[string][]string, orphansBySandbox map[string]sets.Set[string]) (map[string][]string, []string) {
+func (r *PoolReconciler) getLatestReleased(ctx context.Context, batchSandboxes []*sandboxv1alpha1.BatchSandbox, succeedMap map[string][]string, orphansBySandbox map[string]sets.Set[string]) (map[string][]string, map[string][]string) {
 	log := logf.FromContext(ctx)
 	sandboxByName := make(map[string]*sandboxv1alpha1.BatchSandbox, len(batchSandboxes))
 	for _, bs := range batchSandboxes {
@@ -1145,7 +1179,7 @@ func (r *PoolReconciler) getLatestReleased(ctx context.Context, batchSandboxes [
 	}
 
 	toSyncMap := make(map[string][]string, len(succeedMap))
-	orphanPods := make([]string, 0)
+	orphanPods := make(map[string][]string)
 	for sandboxName, succeedPods := range succeedMap {
 		if len(succeedPods) == 0 {
 			continue
@@ -1153,14 +1187,14 @@ func (r *PoolReconciler) getLatestReleased(ctx context.Context, batchSandboxes [
 		sandbox, ok := sandboxByName[sandboxName]
 		if !ok {
 			log.Info("GC: no live sandbox in pool for recycle result, collecting orphan pods", "sandbox", sandboxName, "pods", succeedPods)
-			orphanPods = append(orphanPods, succeedPods...)
+			orphanPods[sandboxName] = append(orphanPods[sandboxName], succeedPods...)
 			continue
 		}
 		confirmedOrphans := orphansBySandbox[sandboxName]
 		ownedSucceeded := make([]string, 0, len(succeedPods))
 		for _, podName := range succeedPods {
 			if confirmedOrphans.Has(podName) {
-				orphanPods = append(orphanPods, podName)
+				orphanPods[sandboxName] = append(orphanPods[sandboxName], podName)
 			} else {
 				ownedSucceeded = append(ownedSucceeded, podName)
 			}
@@ -1241,7 +1275,7 @@ func (r *PoolReconciler) scheduleSandbox(ctx context.Context, pool *sandboxv1alp
 	// A missed delete or recovery from sandbox annotations can leave old
 	// reservations under the same Pool name. Confirm ownership before pruning:
 	// terminating Pods of this generation can also be absent from the candidates.
-	var stale []string
+	stale := make(map[string][]string)
 	for name := range unlisted {
 		pod := &corev1.Pod{}
 		err := r.Get(ctx, client.ObjectKey{Namespace: pool.Namespace, Name: name}, pod)
@@ -1252,12 +1286,13 @@ func (r *PoolReconciler) scheduleSandbox(ctx context.Context, pool *sandboxv1alp
 			return nil, err
 		}
 		if !metav1.IsControlledBy(pod, pool) {
-			stale = append(stale, name)
+			owner := latestAllocation[name]
+			stale[owner] = append(stale[owner], name)
 			delete(latestAllocation, name)
 		}
 	}
-	if len(stale) > 0 {
-		r.Allocator.ReleasePodsAllocation(ctx, pool.Namespace, pool.Name, stale)
+	for sandboxName, podNames := range stale {
+		r.Allocator.ReleasePodsAllocation(ctx, pool.Namespace, pool.Name, sandboxName, podNames)
 	}
 	result := &scheduleResult{
 		LatestAllocation: latestAllocation,

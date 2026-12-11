@@ -501,7 +501,7 @@ func TestSyncSandboxReleased_Success(t *testing.T) {
 			return nil
 		}).Times(1)
 	// Phase 2: release from memory only after annotation is committed.
-	store.EXPECT().ReleaseAllocation(gomock.Any(), "ns1", "pool1", pods).Times(1)
+	store.EXPECT().ReleaseAllocation(gomock.Any(), "ns1", "pool1", "sbx1", pods).Times(1)
 
 	err := allocator.SyncSandboxReleased(context.Background(), sandbox, pods)
 	assert.NoError(t, err)

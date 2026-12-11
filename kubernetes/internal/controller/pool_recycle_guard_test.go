@@ -281,7 +281,7 @@ func TestPoolRecycleGuardMixedOwnedAndOrphanPods(t *testing.T) {
 	assert.False(t, outcome.orphans[sandbox.Name].Has(ownedPod.Name))
 
 	toSyncMap, orphanPods := r.getLatestReleased(ctx, outcome.sandboxes, outcome.succeeded, outcome.orphans)
-	assert.Equal(t, []string{orphanPod.Name}, orphanPods)
+	assert.Equal(t, map[string][]string{sandbox.Name: {orphanPod.Name}}, orphanPods)
 	assert.Equal(t, map[string][]string{sandbox.Name: {ownedPod.Name}}, toSyncMap)
 }
 
