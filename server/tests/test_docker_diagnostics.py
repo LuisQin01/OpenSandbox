@@ -95,19 +95,58 @@ def test_stable_log_diagnostics_policy_is_owned_by_docker_service() -> None:
 
 
 def test_stable_event_diagnostics_policy_is_owned_by_docker_service() -> None:
-    service = _DiagnosticsService(_container({"State": {}}))
-    events = [f"event {index}" for index in range(51)]
-    service.get_sandbox_events = MagicMock(return_value="\n".join(events))
+    logs = [{"Start": f"t{i}", "ExitCode": 0, "Output": "ok"} for i in range(52)]
+    service = _DiagnosticsService(_container({"State": {"Health": {"Log": logs}}}))
 
     result = service.get_sandbox_event_diagnostics("sbx-1", scope="ALL")
 
+    events = service.get_sandbox_events("sbx-1", limit=51)
     assert result.scope == "all"
-    assert result.content.splitlines() == events[:50]
+    assert result.content.splitlines() == events.splitlines()[:50]
     assert result.truncated is True
     assert result.warnings == (
         "The current backend only contributes runtime events to the all scope.",
     )
-    service.get_sandbox_events.assert_called_once_with("sbx-1", limit=51)
+
+
+@pytest.mark.parametrize("scope", ["runtime", "all"])
+@pytest.mark.parametrize(
+    ("output", "expected", "truncated"),
+    [
+        (None, "", False),
+        ("", "", False),
+        ("x" * 200, "x" * 200, False),
+        ("成" * 200 + "\n", "成" * 200, False),
+        ("x" * 201, "x" * 200, True),
+    ],
+    ids=["null", "empty", "at-limit", "unicode-with-newline", "over-limit"],
+)
+def test_event_diagnostics_reports_clipped_health_output(
+    scope: str, output: str | None, expected: str, truncated: bool
+) -> None:
+    logs = [
+        {"Start": "t1", "ExitCode": 1, "Output": output},
+        {"Start": "t2", "ExitCode": 0, "Output": "ok"},
+    ]
+    service = _DiagnosticsService(_container({"State": {"Health": {"Log": logs}}}))
+
+    result = service.get_sandbox_event_diagnostics("sbx-1", scope)
+
+    assert result.content.endswith(f"  [t1] exit=1 {expected}\n  [t2] exit=0 ok")
+    assert result.content == service.get_sandbox_events("sbx-1")
+    assert result.truncated is truncated
+    assert bool(result.warnings) == (scope == "all")
+
+
+def test_health_output_outside_event_limit_does_not_count_as_clipped() -> None:
+    logs = [{"Start": "t1", "Output": "x" * 201}, {"Start": "t2", "Output": "ok"}]
+    service = _DiagnosticsService(_container({"State": {"Health": {"Log": logs}}}))
+
+    content, health_truncated = service._collect_sandbox_events("sbx-1", limit=1)
+
+    assert "[t1]" not in content
+    assert "[t2]" in content
+    assert health_truncated is False
 
 
 @pytest.mark.parametrize(

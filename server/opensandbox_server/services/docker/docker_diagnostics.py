@@ -31,6 +31,7 @@ _SUPPORTED_LOG_SCOPES = ("container", "all")
 _SUPPORTED_EVENT_SCOPES = ("runtime", "all")
 _STABLE_LOG_LINE_LIMIT = 100
 _STABLE_EVENT_LINE_LIMIT = 50
+_HEALTH_OUTPUT_LIMIT = 200
 
 
 def _container_lifecycle_state(container: Any) -> tuple[str, str, str]:
@@ -116,11 +117,11 @@ class DockerDiagnosticsMixin:
         if normalized_scope not in _SUPPORTED_EVENT_SCOPES:
             raise unsupported_scope_error("events", scope, _SUPPORTED_EVENT_SCOPES)
 
-        content = self.get_sandbox_events(
+        content, health_truncated = self._collect_sandbox_events(
             sandbox_id,
             limit=_STABLE_EVENT_LINE_LIMIT + 1,
         )
-        content, truncated = limit_diagnostic_lines(
+        content, lines_truncated = limit_diagnostic_lines(
             content,
             _STABLE_EVENT_LINE_LIMIT,
             keep_tail=False,
@@ -133,7 +134,7 @@ class DockerDiagnosticsMixin:
             kind="events",
             scope=normalized_scope,
             content=content,
-            truncated=truncated,
+            truncated=health_truncated or lines_truncated,
             warnings=warnings,
         )
 
@@ -159,6 +160,10 @@ class DockerDiagnosticsMixin:
         return output or "(no logs)"
 
     def get_sandbox_events(self, sandbox_id: str, limit: int = 50) -> str:
+        content, _ = self._collect_sandbox_events(sandbox_id, limit)
+        return content
+
+    def _collect_sandbox_events(self, sandbox_id: str, limit: int) -> tuple[str, bool]:
         container = self._get_container_by_sandbox_id(sandbox_id)
         attrs = container.attrs or {}
         state = attrs.get("State", {})
@@ -187,16 +192,20 @@ class DockerDiagnosticsMixin:
         if state.get("Error"):
             lines.append(f"Event:      Error - {state['Error']}")
 
+        health_truncated = False
         health = state.get("Health", {})
         if health:
             lines.append(f"Health:     {health.get('Status', 'N/A')}")
             for entry in (health.get("Log") or [])[-limit:]:
                 ts = entry.get("Start", "")
                 exit_code_h = entry.get("ExitCode", "")
-                output_h = (entry.get("Output") or "").strip()[:200]
+                output_h = (entry.get("Output") or "").strip()
+                if len(output_h) > _HEALTH_OUTPUT_LIMIT:
+                    health_truncated = True
+                    output_h = output_h[:_HEALTH_OUTPUT_LIMIT]
                 lines.append(f"  [{ts}] exit={exit_code_h} {output_h}")
 
         if len(lines) <= 3:
             lines.append("(no notable events)")
 
-        return "\n".join(lines)
+        return "\n".join(lines), health_truncated
